@@ -4,20 +4,22 @@
 
 A self-contained 9x9 Sudoku model and **deterministic** constraint solver in
 pure Standard ML. Candidate elimination over rows / columns / boxes is combined
-with backtracking guided by the minimum-remaining-values (MRV) heuristic, so a
-given puzzle always produces the **same** solution under both **MLton** and
+with backtracking guided by the minimum-remaining-values (MRV) heuristic,
+applied both to the candidates of a cell and to the places left for a digit in a
+row, column or box, so a given puzzle always produces the **same** solution under both **MLton** and
 **Poly/ML**.
 
 No dependencies, no FFI, no threads, no clock, no randomness: same input, same
-output. Cell selection (lowest index on an MRV tie) and value order (ascending
-candidates) are fixed, so solutions are reproducible and byte-identical across
+output. The choice of branch (fewest alternatives; on a tie the lowest cell
+first, then digits by row, column and box) and the order of alternatives
+(ascending) are fixed, so solutions are reproducible and byte-identical across
 compilers.
 
 ## Scope decision: self-contained solver (no minikanren)
 
 The master scope allowed *either* vendoring `sml-minikanren` *or* a dedicated
 constraint solver. This library ships a **self-contained, dependency-free**
-constraint-propagation + MRV-backtracking solver (Layout A). A purpose-built
+candidate-elimination + MRV-backtracking solver (Layout A). A purpose-built
 Sudoku solver is dramatically faster than a relational/minikanren encoding —
 it solves Arto Inkala's "world's hardest" puzzle in milliseconds — which keeps
 CI test runtime small and fully reproducible. There is therefore no external
@@ -48,7 +50,9 @@ end
 
 Rows and columns are 0-based; `(r, c)` is row `r`, column `c`. A board is parsed
 from an 81-character string read left-to-right, top-to-bottom, where `.` or `0`
-mark a blank and `1`..`9` a given clue.
+mark a blank and `1`..`9` a given clue. `get`, `set` and `candidates` raise
+`Subscript` for a row or column outside `0..8`; `set` raises `Domain` for a value
+outside `0..9` (`0` clears the cell).
 
 ## Example
 
@@ -136,19 +140,21 @@ examples/
   demo.sml       parse / solve / uniqueness walkthrough
 test/
   harness.sml    shared assertion harness
-  test.sml       canonical puzzle vectors (31 checks)
+  test.sml       canonical puzzle vectors (43 checks)
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-31 deterministic checks. Three canonical puzzles with **known unique
+43 deterministic checks. Three canonical puzzles with **known unique
 solutions** — the Wikipedia easy example, Arto Inkala's 2012 "world's hardest"
 Sudoku, and a 17-clue minimal puzzle — are each asserted to solve to their exact
 solution string and to have exactly one solution (`countSolutions … 2 = 1`). An
 over-constrained (but duplicate-free) board is asserted to return `NONE`/`0`,
-and `isValid` is checked to reject row, column and box duplicates. Parsing,
+and `isValid` is checked to reject row, column and box duplicates. Range
+errors, a digit with no place in a row, and a sparse 17-clue board with many
+solutions are covered as well. Parsing,
 rendering, `set` persistence, and `candidates` are also covered. Run
 `make all-tests` to verify identical output under both compilers.
 
