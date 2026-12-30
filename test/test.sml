@@ -125,6 +125,52 @@ struct
       val () = checkInt "empty board, cap 5 -> 5" (5, Sudoku.countSolutions Sudoku.empty 5)
       val () = checkInt "empty board is valid -> isValid" (1, if Sudoku.isValid Sudoku.empty then 1 else 0)
       val () = checkInt "empty solveAll cap 3 -> 3" (3, List.length (Sudoku.solveAll Sudoku.empty 3))
+
+      val () = section "get / set / candidates range checks"
+      fun raisesSubscript f = (ignore (f ()); false) handle Subscript => true | _ => false
+      fun raisesDomain f = (ignore (f ()); false) handle Domain => true | _ => false
+      val eb = valOf (Sudoku.fromString easy)
+      val outside = [(0, 9), (1, ~1), (9, 0), (~1, 0), (8, 9), (~1, 9)]
+      val () = check "get off the board raises Subscript"
+                 (List.all (fn (r, c) => raisesSubscript (fn () => Sudoku.get eb r c)) outside)
+      val () = check "set off the board raises Subscript"
+                 (List.all (fn (r, c) => raisesSubscript (fn () => Sudoku.set eb r c 5)) outside)
+      val () = check "candidates off the board raises Subscript"
+                 (List.all (fn (r, c) => raisesSubscript (fn () => Sudoku.candidates eb r c)) outside)
+      val () = checkInt "get at the last cell (8,8)" (9, Sudoku.get eb 8 8)
+      val () = check "set outside 0..9 raises Domain"
+                 (List.all (fn v => raisesDomain (fn () => Sudoku.set Sudoku.empty 0 0 v))
+                           [~1, 10, 40, 208])
+      val () = checkInt "set accepts 9" (9, Sudoku.get (Sudoku.set Sudoku.empty 8 8 9) 8 8)
+      val () = checkInt "set 0 clears a cell" (29, Sudoku.clues (Sudoku.set eb 0 0 0))
+
+      val () = section "digit with no place / sparse boards"
+      (* valid, every blank has a candidate, but 1 cannot go anywhere in row 0 *)
+      val noPlace =
+        List.foldl (fn ((r, c, v), b) => Sudoku.set b r c v) Sudoku.empty
+                   [(1, 0, 1), (2, 3, 1), (0, 8, 2), (3, 6, 1), (6, 7, 1)]
+      val () = checkBool "no place for 1 in row 0: valid" (true, Sudoku.isValid noPlace)
+      val () = checkBool "no place for 1 in row 0: solve = NONE"
+                 (false, isSome (Sudoku.solve noPlace))
+      (* 17 clues, many solutions; needs millions of nodes if branching only on
+         the candidates of single cells *)
+      val sparse = valOf (Sudoku.fromString
+        ".....6....59.....82....8....45........3........6..3.54...325..6..................")
+      val () = checkString "sparse 17-clue board: first solution in search order"
+                 ("378956241659214378214738965145682739983547612726193854497325186561879423832461597",
+                  case Sudoku.solve sparse of SOME s => Sudoku.toString s | NONE => "")
+      fun extends (b, s) =
+        List.all (fn i => let val v = Sudoku.get b (i div 9) (i mod 9)
+                          in v = 0 orelse v = Sudoku.get s (i div 9) (i mod 9) end)
+                 (List.tabulate (81, fn i => i))
+      val sols = Sudoku.solveAll sparse 20
+      fun distinct [] = true
+        | distinct (x :: xs) = not (List.exists (fn y => y = x) xs) andalso distinct xs
+      val () = check "sparse board: 20 distinct complete solutions that keep the clues"
+                 (List.length sols = 20
+                  andalso List.all (fn s => Sudoku.isComplete s andalso extends (sparse, s)) sols
+                  andalso distinct (List.map Sudoku.toString sols))
+      val () = checkInt "sparse board: countSolutions agrees" (20, Sudoku.countSolutions sparse 20)
     in
       Harness.run ()
     end

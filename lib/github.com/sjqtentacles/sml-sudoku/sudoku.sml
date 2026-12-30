@@ -1,7 +1,7 @@
 (* sudoku.sml
 
    Implementation of SUDOKU: a 9x9 board over an immutable int vector and a
-   deterministic constraint-propagation + MRV backtracking solver. Bit ops on
+   deterministic candidate-elimination + MRV backtracking solver. Bit ops on
    candidate sets go through Word (bit v set <=> digit v is taken). *)
 
 structure Sudoku :> SUDOKU =
@@ -15,9 +15,17 @@ struct
 
   val empty : board = Vector.tabulate (ncells, fn _ => 0)
 
-  fun idx (r, c) = r * size + c
+  (* each coordinate is checked: a bad column would alias another row's cell *)
+  fun idx (r, c) =
+    if r < 0 orelse r >= size orelse c < 0 orelse c >= size then raise Subscript
+    else r * size + c
   fun get b r c = Vector.sub (b, idx (r, c))
-  fun set b r c v = Vector.update (b, idx (r, c), v)
+  fun set b r c v =
+    let val i = idx (r, c)
+    in
+      if v < 0 orelse v > size then raise Domain
+      else Vector.update (b, i, v)
+    end
 
   fun clues b = Vector.foldl (fn (v, n) => if v <> 0 then n + 1 else n) 0 b
 
@@ -136,110 +144,102 @@ struct
 
   fun isComplete b = clues b = ncells andalso isValid b
 
-  (* ---- MRV selection ---- *)
-  (* returns SOME (index, mask) of the empty cell with fewest candidates
-     (lowest index breaks ties); NONE if no empty cell remains *)
-  fun selectMRV arr =
+  (* ---- search ----
+     Each step branches on whichever has the fewest alternatives: the candidates
+     of one blank cell, or the places left for one digit in one row, column or
+     box. No alternatives means a dead end, so a digit with nowhere to go is
+     noticed as soon as a cell with no candidate. Ties: cells (lowest index
+     first) before digits (rows, then columns, then boxes; ascending digit in a
+     unit). Alternatives are tried in ascending digit or cell order.
+     Calls `found` on arr at each solution, and stops once it returns true. *)
+  fun search (b : board, found : int array -> bool) =
     let
-      fun go (i, best) =
-        if i >= ncells then best
-        else if Array.sub (arr, i) <> 0 then go (i + 1, best)
+      val arr = Array.array (ncells, 0)
+      (* units: rows 0..8, columns 9..17, boxes 18..26 *)
+      val nunits = 3 * size
+      fun units i =
+        let val r = i div size and c = i mod size
+        in [r, size + c, 2 * size + (r div boxSize) * boxSize + c div boxSize] end
+      fun cellOf (k, j) =
+        if k < size then k * size + j
+        else if k < 2 * size then j * size + (k - size)
+        else
+          let val b = k - 2 * size
+          in ((b div boxSize) * boxSize + j div boxSize) * size
+             + (b mod boxSize) * boxSize + j mod boxSize
+          end
+      val used = Array.array (nunits, 0w0 : word)   (* digits placed in each unit *)
+      fun put (i, v) =
+        (Array.update (arr, i, v);
+         List.app (fn k => Array.update (used, k, Word.orb (Array.sub (used, k), bitOf v)))
+                  (units i))
+      fun take (i, v) =
+        (Array.update (arr, i, 0);
+         List.app (fn k => Array.update (used, k,
+                             Word.andb (Array.sub (used, k), Word.notb (bitOf v))))
+                  (units i))
+      fun maskAt i =
+        Word.andb (fullMask, Word.notb
+          (List.foldl (fn (k, m) => Word.orb (m, Array.sub (used, k))) 0w0 (units i)))
+      fun digits m = List.filter (fn v => isSet (m, v)) (List.tabulate (size, fn k => k + 1))
+      (* best is (n, moves): the shortest list of alternative moves so far *)
+      fun byCell (i, best as (n, _)) =
+        if i >= ncells orelse n <= 1 then best
+        else if Array.sub (arr, i) <> 0 then byCell (i + 1, best)
+        else
+          let val m = maskAt i val cnt = popcount m
+          in byCell (i + 1, if cnt < n then (cnt, List.map (fn v => (i, v)) (digits m))
+                            else best)
+          end
+      fun byDigit (k, best as (n, _)) =
+        if k >= nunits orelse n <= 1 then best
         else
           let
-            val m = candMask (arr, i)
-            val cnt = popcount m
-            val best' =
-              case best of
-                NONE => SOME (i, m, cnt)
-              | SOME (_, _, bc) => if cnt < bc then SOME (i, m, cnt) else best
-          in
-            if cnt = 0 then SOME (i, m, 0)  (* dead end: stop early *)
-            else go (i + 1, best')
-          end
+            val cells =
+              List.mapPartial
+                (fn j => let val i = cellOf (k, j)
+                         in if Array.sub (arr, i) = 0 then SOME (i, maskAt i) else NONE end)
+                (List.tabulate (size, fn j => j))
+            fun try (v, best as (n, _)) =
+              let
+                val places = List.filter (fn (_, m) => isSet (m, v)) cells
+                val cnt = List.length places
+              in if cnt < n then (cnt, List.map (fn (i, _) => (i, v)) places) else best end
+            val missing = digits (Word.notb (Array.sub (used, k)))
+          in byDigit (k + 1, List.foldl try best missing) end
+      fun go () =
+        case byDigit (0, byCell (0, (size + 1, []))) of
+          (n, moves) =>
+            if n > size then found arr    (* no blank cell left *)
+            else List.exists (fn (i, v) =>
+                   let val () = put (i, v)
+                       val stop = go ()
+                   in take (i, v); stop end) moves
     in
-      case go (0, NONE) of
-        NONE => NONE
-      | SOME (i, m, _) => SOME (i, m)
+      Vector.appi (fn (i, v) => if v <> 0 then put (i, v) else ()) b;
+      ignore (go ())
     end
 
-  (* fill solution into arr in place; returns true on success *)
-  fun solveInPlace arr =
-    case selectMRV arr of
-      NONE => true
-    | SOME (i, mask) =>
-        if mask = 0w0 then false
-        else
-          let
-            fun loop v =
-              if v > size then false
-              else if isSet (mask, v) then
-                (Array.update (arr, i, v);
-                 if solveInPlace arr then true
-                 else (Array.update (arr, i, 0); loop (v + 1)))
-              else loop (v + 1)
-          in loop 1 end
-
-  fun toArray b = Array.tabulate (ncells, fn i => Vector.sub (b, i))
   fun freeze arr = Vector.tabulate (ncells, fn i => Array.sub (arr, i))
 
-  fun solve b =
-    if not (isValid b) then NONE
+  (* up to cap solutions, in search order *)
+  fun solveAll b cap =
+    if cap <= 0 orelse not (isValid b) then []
     else
-      let val arr = toArray b
-      in if solveInPlace arr then SOME (freeze arr) else NONE end
+      let
+        val acc = ref ([] : board list)
+        val n = ref 0
+        val () = search (b, fn arr => (acc := freeze arr :: !acc; n := !n + 1; !n >= cap))
+      in List.rev (!acc) end
+
+  fun solve b = case solveAll b 1 of sol :: _ => SOME sol | [] => NONE
 
   (* count up to cap solutions *)
   fun countSolutions b cap =
     if cap <= 0 orelse not (isValid b) then 0
     else
       let
-        val arr = toArray b
-        (* count solutions, but never more than `remaining` (bounds the search) *)
-        fun go remaining =
-          if remaining <= 0 then 0
-          else
-            case selectMRV arr of
-              NONE => 1
-            | SOME (i, mask) =>
-                if mask = 0w0 then 0
-                else
-                  let
-                    fun loop (v, acc) =
-                      if v > size orelse acc >= remaining then acc
-                      else if isSet (mask, v) then
-                        let
-                          val () = Array.update (arr, i, v)
-                          val sub = go (remaining - acc)
-                          val () = Array.update (arr, i, 0)
-                        in loop (v + 1, acc + sub) end
-                      else loop (v + 1, acc)
-                  in loop (1, 0) end
-      in go cap end
-
-  fun solveAll b cap =
-    if cap <= 0 orelse not (isValid b) then []
-    else
-      let
-        val arr = toArray b
-        val acc = ref ([] : board list)
         val n = ref 0
-        fun go () =
-          if !n >= cap then ()
-          else
-            case selectMRV arr of
-              NONE => (acc := freeze arr :: !acc; n := !n + 1)
-            | SOME (i, mask) =>
-                if mask = 0w0 then ()
-                else
-                  let
-                    fun loop v =
-                      if v > size orelse !n >= cap then ()
-                      else
-                        (if isSet (mask, v) then
-                           (Array.update (arr, i, v); go ();
-                            Array.update (arr, i, 0))
-                         else ();
-                         loop (v + 1))
-                  in loop 1 end
-      in go (); List.rev (!acc) end
+        val () = search (b, fn _ => (n := !n + 1; !n >= cap))
+      in !n end
 end
